@@ -43,7 +43,8 @@ class Storage {
 class TwitterAPI {
   constructor(csrfToken) {
     this.api = axios.create({
-      baseURL: "https://api.x.com",
+      // Same-origin path used by the x.com web client (avoids CORS issues with api.x.com)
+      baseURL: "https://x.com/i/api",
       withCredentials: true,
       headers: {
         Authorization:
@@ -55,37 +56,28 @@ class TwitterAPI {
     });
   }
 
-  async blockUser(id) {
+  // The v1.1 block/mute endpoints accept screen_name directly, so no user ID lookup is needed.
+  // (The old /2/timeline/conversation lookup endpoint was retired by X and now returns 403.)
+  async blockUser(screenName) {
     try {
-      await this.api.post("/1.1/blocks/create.json", Qs.stringify({ user_id: id }), {
+      await this.api.post("/1.1/blocks/create.json", Qs.stringify({ screen_name: screenName }), {
         headers: { "Content-Type": "application/x-www-form-urlencoded" },
       });
-      console.log(`User ${id} blocked successfully`);
+      console.log(`User @${screenName} blocked successfully`);
     } catch (error) {
-      console.error(`Error blocking user ${id}:`, error);
+      console.error(`Error blocking user @${screenName}:`, error);
       throw error;
     }
   }
 
-  async getUserId(tweetId, screenName) {
+  async muteUser(screenName) {
     try {
-      const { data } = await this.api.get(`/2/timeline/conversation/${tweetId}.json`);
-      const users = data.globalObjects.users;
-      return Object.keys(users).find((key) => users[key].screen_name === screenName);
-    } catch (error) {
-      console.error(`Error fetching user ID for ${screenName}:`, error);
-      throw error;
-    }
-  }
-
-  async muteUser(id) {
-    try {
-      await this.api.post("/1.1/mutes/users/create.json", Qs.stringify({ user_id: id }), {
+      await this.api.post("/1.1/mutes/users/create.json", Qs.stringify({ screen_name: screenName }), {
         headers: { "Content-Type": "application/x-www-form-urlencoded" },
       });
-      console.log(`User ${id} muted successfully`);
+      console.log(`User @${screenName} muted successfully`);
     } catch (error) {
-      console.error(`Error muting user ${id}:`, error);
+      console.error(`Error muting user @${screenName}:`, error);
       throw error;
     }
   }
@@ -145,12 +137,11 @@ class TweetBlocker {
 
   async blockTweet(tweetInfo, tweetElement) {
     try {
-      const userId = await this.api.getUserId(tweetInfo.tweetId, tweetInfo.userName);
-      if (!userId) {
-        throw new Error(`User ID not found for ${tweetInfo.userName}`);
+      if (!tweetInfo.userName) {
+        throw new Error("Screen name not found for tweet");
       }
 
-      await this.api.blockUser(userId);
+      await this.api.blockUser(tweetInfo.userName);
       await this.storage.set(`blocked_${tweetInfo.tweetId}`, true);
       console.log(`Tweet ${tweetInfo.tweetId} marked as blocked`);
 
@@ -165,12 +156,11 @@ class TweetBlocker {
 
   async muteTweet(tweetInfo, tweetElement) {
     try {
-      const userId = await this.api.getUserId(tweetInfo.tweetId, tweetInfo.userName);
-      if (!userId) {
-        throw new Error(`User ID not found for ${tweetInfo.userName}`);
+      if (!tweetInfo.userName) {
+        throw new Error("Screen name not found for tweet");
       }
 
-      await this.api.muteUser(userId);
+      await this.api.muteUser(tweetInfo.userName);
       this.showNotification(`<span><b>@${tweetInfo.userName}</b> muted</span><span style="height: 16px">🤫</span>`);
       tweetElement.style.display = "none";
       console.log("Tweet muted:", tweetInfo.tweetText);
