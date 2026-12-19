@@ -1,0 +1,79 @@
+# Builds the extension and submits it to the Chrome Web Store for review when a version tag is pushed.
+#
+# Release: bump "version" in package.json, commit, then
+#   git tag v1.2.3 && git push origin master v1.2.3
+#
+# One-time setup, in GitHub → repo Settings → Secrets and variables → Actions:
+#   Secret    CWS_SERVICE_ACCOUNT_KEY   the service account's JSON key on one line: jq -c . key.json | pbcopy
+#                                       (GitHub masks each line of a secret in logs; a multi-line key
+#                                       would turn every "{" and "}" in error output into ***)
+#   Variable  CWS_PUBLISHER_ID          Developer Dashboard → Publisher → Settings → Publisher ID
+name: Publish to Chrome Web Store
+
+on:
+  push:
+    tags: ["v*"]
+  # Dry run: Actions tab → "Publish to Chrome Web Store" → Run workflow (or `gh workflow run publish.yml`).
+  # Builds and checks the store credentials, but uploads and publishes nothing.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Never run two submissions at once; the store rejects an upload while another is processing.
+concurrency:
+  group: chrome-web-store
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    env:
+      CWS_EXTENSION_ID: mhadildhadlnpmihoiiebeobmppfplnj
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check the tag matches package.json
+        if: github.event_name == 'push'
+        run: |
+          version="$(node -p 'require("./package.json").version')"
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME doesn't match package.json version $version. Bump the version, commit, and tag that commit."
+            exit 1
+          fi
+
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 10
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - run: pnpm install --frozen-lockfile
+
+      - run: pnpm build
+
+      - name: Zip dist
+        run: cd dist && zip -qr -X ../dist.zip .
+
+      # The same files as dist.zip, downloadable from the run page.
+      - uses: actions/upload-artifact@v7
+        with:
+          name: x-simple-block-${{ github.ref_name }}
+          path: dist/
+
+      - name: Check credentials (dry run, publishes nothing)
+        if: github.event_name == 'workflow_dispatch'
+        run: node scripts/publish-chrome.mjs --status
+        env:
+          CWS_SERVICE_ACCOUNT_KEY: ${{ secrets.CWS_SERVICE_ACCOUNT_KEY }}
+          CWS_PUBLISHER_ID: ${{ vars.CWS_PUBLISHER_ID }}
+
+      - name: Upload and submit for review
+        if: github.event_name == 'push'
+        run: node scripts/publish-chrome.mjs dist.zip
+        env:
+          CWS_SERVICE_ACCOUNT_KEY: ${{ secrets.CWS_SERVICE_ACCOUNT_KEY }}
+          CWS_PUBLISHER_ID: ${{ vars.CWS_PUBLISHER_ID }}
