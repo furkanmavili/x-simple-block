@@ -49,6 +49,27 @@
   margin-left: 10px;
 }
 
+/* Redesigned X UI: buttons sit next to the post's "More" (⋯) button in the header and copy its
+   sizing: a 32px round hit area around an 18.75px icon (the size of X's engagement icons), 4px apart. */
+.x-button-container--header {
+  height: auto;
+  margin-left: 0;
+  /* X's header buttons use the same negative margin so the header row doesn't get taller. */
+  margin-block: -8px;
+}
+
+.x-button-container--header .x-block-button,
+.x-button-container--header .x-mute-button {
+  width: 32px;
+  height: 32px;
+}
+
+.x-button-container--header .x-block-button svg,
+.x-button-container--header .x-mute-button svg {
+  width: 18.75px;
+  height: 18.75px;
+}
+
 .x-button-container.multiple-buttons {
   right: -54px;
 }

@@ -3,11 +3,6 @@ import axios from "axios";
 import Qs from "qs";
 
 const CONFIG = {
-  tweetSelector: 'article[data-testid="tweet"]',
-  userNameSelector: 'div[data-testid="User-Name"]',
-  tweetTextSelector: 'div[data-testid="tweetText"]',
-  userLinkSelector: 'a[role="link"]',
-  tweetLinkSelector: 'a[href*="/status/"]',
   blockButtonClass: "x-block-button",
   muteButtonClass: "x-mute-button",
   blockIcon: `<svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="2" ><path stroke-linecap="round" stroke-linejoin="round" d="M18.364 18.364A9 9 0 0 0 5.636 5.636m12.728 12.728A9 9 0 0 1 5.636 5.636m12.728 12.728L5.636 5.636" /></svg>`,
@@ -15,6 +10,59 @@ const CONFIG = {
     <path stroke-linecap="round" stroke-linejoin="round" d="M17.25 9.75 19.5 12m0 0 2.25 2.25M19.5 12l2.25-2.25M19.5 12l-2.25 2.25m-10.5-6 4.72-4.72a.75.75 0 0 1 1.28.53v15.88a.75.75 0 0 1-1.28.53l-4.72-4.72H4.51c-.88 0-1.704-.507-1.938-1.354A9.009 9.009 0 0 1 2.25 12c0-.83.112-1.633.322-2.396C2.806 8.756 3.63 8.25 4.51 8.25H6.75Z" />
   </svg>`,
 };
+
+// "/<screen_name>/status/<id>" -> { userName, tweetId }. X also links some posts as "/i/status/<id>",
+// which has no screen name; return an empty name for those so we never block the wrong account.
+function parseStatusPath(path) {
+  const [, userName = "", tweetId = null] = path?.match(/^\/([A-Za-z0-9_]+)\/status\/(\d+)/) ?? [];
+  return { userName: userName === "i" ? "" : userName, tweetId };
+}
+
+// X is rolling the redesigned web client out gradually, so some users still get the old DOM and
+// some can see both. Each layout knows how to find posts, where the buttons go, and how to read a
+// post's author. A post is handled by the first layout whose postSelector matches it.
+const LAYOUTS = [
+  {
+    // Original web client: everything is tagged with data-testid.
+    name: "legacy",
+    postSelector: 'article[data-testid="tweet"]',
+    findButtonSlot(post) {
+      const userName = post.querySelector('div[data-testid="User-Name"]');
+      return userName ? { parent: userName, before: null } : null;
+    },
+    extractTweetInfo(post) {
+      const tweetText = post.querySelector('div[data-testid="tweetText"]')?.textContent ?? "";
+      const userNameElement = post.querySelector('div[data-testid="User-Name"] a[role="link"]');
+      const userName = userNameElement?.href.split("/").pop() ?? "";
+      const tweetLink = post.querySelector('a[href*="/status/"]');
+      const tweetId = tweetLink?.href.match(/\/status\/(\d+)/)?.[1] ?? null;
+      return { tweetId, tweetText, userName };
+    },
+    getHideTarget: (post) => post,
+  },
+  {
+    // Redesigned web client (Dec 2026): Tailwind classes, no data-testid attributes at all.
+    // Timeline posts and replies are <article> inside div[role="article"][data-href="/user/status/id"].
+    // The focal post on a status page is a bare <article> whose first status link is its own permalink.
+    name: "redesign",
+    postSelector: "article:not([data-testid])",
+    findButtonSlot(post) {
+      // The header's "More" (⋯) button. Repost and Share also open menus, but they live in the
+      // engagement bar (role="group"). Matching on structure, not aria-label, keeps this locale-proof.
+      const moreButton = [...post.querySelectorAll('button[aria-haspopup="menu"]')].find(
+        (button) => !button.closest('[role="group"]')
+      );
+      return moreButton ? { parent: moreButton.parentElement, before: moreButton, variant: "header" } : null;
+    },
+    extractTweetInfo(post) {
+      const wrapper = post.closest('[role="article"][data-href]');
+      const permalink = wrapper?.dataset.href ?? post.querySelector('a[href*="/status/"]')?.getAttribute("href");
+      const tweetText = post.querySelector('[id$="-text"]')?.textContent ?? "";
+      return { ...parseStatusPath(permalink), tweetText };
+    },
+    getHideTarget: (post) => post.closest('[role="article"]') ?? post,
+  },
+];
 
 class Storage {
   constructor() {
@@ -125,16 +173,6 @@ class TweetBlocker {
     return button;
   }
 
-  extractTweetInfo(tweet) {
-    const tweetText = tweet.querySelector(CONFIG.tweetTextSelector)?.textContent ?? "";
-    const userNameElement = tweet.querySelector(`${CONFIG.userNameSelector} ${CONFIG.userLinkSelector}`);
-    const extractedUserName = userNameElement?.href.split("/").pop() ?? "";
-    const tweetLink = tweet.querySelector(CONFIG.tweetLinkSelector);
-    const tweetId = tweetLink?.href.match(/\/status\/(\d+)/)?.[1] ?? null;
-
-    return { tweetId, tweetText, userName: extractedUserName };
-  }
-
   async blockTweet(tweetInfo, tweetElement) {
     try {
       if (!tweetInfo.userName) {
@@ -196,35 +234,45 @@ class TweetBlocker {
   }
 
   addBlockButtons() {
-    const tweets = document.querySelectorAll(CONFIG.tweetSelector);
-    tweets.forEach((tweet) => {
-      if (!tweet.querySelector(`.${CONFIG.blockButtonClass}`)) {
-        const tweetInfo = this.extractTweetInfo(tweet);
-        const blockButton = this.createBlockButton(() => this.blockTweet(tweetInfo, tweet));
-        const muteButton = this.createMuteButton(() => this.muteTweet(tweetInfo, tweet));
+    for (const layout of LAYOUTS) {
+      document.querySelectorAll(layout.postSelector).forEach((tweet) => this.addButtonsToTweet(tweet, layout));
+    }
+  }
 
-        // Add show class based on stored settings
-        chrome.storage.sync.get(
-          {
-            showBlockButton: true,
-            showMuteButton: true,
-          },
-          (result) => {
-            if (result.showBlockButton) blockButton.classList.add("show");
-            if (result.showMuteButton) muteButton.classList.add("show");
-          }
-        );
+  addButtonsToTweet(tweet, layout) {
+    // Quoted posts are rendered inside their parent post; only the outer post gets buttons.
+    if (tweet.parentElement?.closest("article")) return;
+    if (tweet.querySelector(`.${CONFIG.blockButtonClass}`)) return;
 
-        const actionsBar = tweet.querySelector(CONFIG.userNameSelector);
-        if (actionsBar) {
-          const buttonContainer = document.createElement("div");
-          buttonContainer.className = "x-button-container";
-          buttonContainer.appendChild(blockButton);
-          buttonContainer.appendChild(muteButton);
-          actionsBar.appendChild(buttonContainer);
-        }
+    const slot = layout.findButtonSlot(tweet);
+    if (!slot) return;
+
+    // Read the post info at click time: X re-renders posts, so anything captured now can go stale.
+    const blockButton = this.createBlockButton(() =>
+      this.blockTweet(layout.extractTweetInfo(tweet), layout.getHideTarget(tweet))
+    );
+    const muteButton = this.createMuteButton(() =>
+      this.muteTweet(layout.extractTweetInfo(tweet), layout.getHideTarget(tweet))
+    );
+
+    // Add show class based on stored settings
+    chrome.storage.sync.get(
+      {
+        showBlockButton: true,
+        showMuteButton: true,
+      },
+      (result) => {
+        if (result.showBlockButton) blockButton.classList.add("show");
+        if (result.showMuteButton) muteButton.classList.add("show");
       }
-    });
+    );
+
+    const buttonContainer = document.createElement("div");
+    buttonContainer.className = "x-button-container";
+    if (slot.variant) buttonContainer.classList.add(`x-button-container--${slot.variant}`);
+    buttonContainer.appendChild(blockButton);
+    buttonContainer.appendChild(muteButton);
+    slot.parent.insertBefore(buttonContainer, slot.before);
   }
 
   observeNewTweets() {
